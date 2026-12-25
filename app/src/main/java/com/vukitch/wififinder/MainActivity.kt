@@ -7,6 +7,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.wifi.WifiManager
+import android.net.wifi.WifiNetworkSuggestion
+import android.app.Activity
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -15,6 +17,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -73,7 +76,64 @@ private fun WifiFinderApp() {
     var scanMessage by remember { mutableStateOf<String?>(null) }
     var scanning by remember { mutableStateOf(false) }
     var scanCompleted by remember { mutableStateOf(false) }
+    var selectedNetwork by remember { mutableStateOf<WifiNetwork?>(null) }
+    var passwordInput by remember { mutableStateOf("") }
+    var showConnectDialog by remember { mutableStateOf(false) }
+    var connectionMessage by remember { mutableStateOf<String?>(null) }
     val ru = language == "RU"
+
+    val addNetworkLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        connectionMessage = if (result.resultCode == Activity.RESULT_OK) {
+            if (ru) "Сеть добавлена в сохранённые. Дальше Android сам управляет подключением; проверь значок Wi-Fi." else "Network saved. Android now manages the connection; check the Wi-Fi status."
+        } else {
+            if (ru) "Добавление сети отменено. Подключение не выполнено." else "Adding the network was cancelled. No connection was made."
+        }
+    }
+
+    fun submitConnection(network: WifiNetwork, password: String) {
+        val normalizedSecurity = network.security.uppercase(Locale.ROOT)
+        if ((normalizedSecurity == "WPA2" || normalizedSecurity == "WPA3") && password.length !in 8..63) {
+            connectionMessage = if (ru) "Пароль WPA должен содержать от 8 до 63 символов." else "A WPA password must contain 8 to 63 characters."
+            return
+        }
+        val builder = WifiNetworkSuggestion.Builder().setSsid(network.ssid)
+        when (normalizedSecurity) {
+            "OPEN" -> Unit
+            "WPA2" -> builder.setWpa2Passphrase(password)
+            "WPA3" -> builder.setWpa3Passphrase(password)
+            else -> {
+                connectionMessage = if (ru) "Этот тип защиты (" + normalizedSecurity + ") пока не поддерживается для добавления." else "This security type (" + normalizedSecurity + ") is not supported yet."
+                return
+            }
+        }
+        val suggestion = runCatching { builder.build() }.getOrElse {
+            connectionMessage = if (ru) "Не удалось подготовить параметры сети: проверь пароль." else "Could not prepare the network configuration. Check the password."
+            return
+        }
+        showConnectDialog = false
+        passwordInput = ""
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val intent = Intent(Settings.ACTION_WIFI_ADD_NETWORKS).apply {
+                putParcelableArrayListExtra(Settings.EXTRA_WIFI_NETWORK_LIST, arrayListOf(suggestion))
+            }
+            runCatching { addNetworkLauncher.launch(intent) }.onFailure {
+                connectionMessage = if (ru) "Не удалось открыть системное окно добавления Wi-Fi." else "Could not open Android's Wi-Fi add-network screen."
+            }
+        } else {
+            val status = runCatching { wifiManager.addNetworkSuggestions(listOf(suggestion)) }
+                .getOrElse { WifiManager.STATUS_NETWORK_SUGGESTIONS_ERROR_INTERNAL }
+            connectionMessage = when (status) {
+                WifiManager.STATUS_NETWORK_SUGGESTIONS_SUCCESS ->
+                    if (ru) "Запрос передан Android. Система сама решит, когда подключиться; это не мгновенная гарантия подключения." else "Suggestion submitted to Android. The system decides when to connect; this does not guarantee an immediate connection."
+                WifiManager.STATUS_NETWORK_SUGGESTIONS_ERROR_APP_DISALLOWED ->
+                    if (ru) "Android не разрешил WiFi Finder управлять предложениями сетей. Проверь специальный доступ Wi-Fi Control." else "Android denied Wi-Fi suggestions for WiFi Finder. Check special Wi-Fi Control access."
+                else ->
+                    if (ru) "Android отклонил сеть (код " + status + ")." else "Android rejected the network (code " + status + ")."
+            }
+        }
+    }
 
     fun readResults() {
         val results = runCatching { wifiManager.scanResults }.getOrDefault(emptyList())
@@ -211,6 +271,7 @@ private fun WifiFinderApp() {
                             }
                         }
                         if (scanMessage != null) item { Hint(scanMessage!!) }
+                        if (connectionMessage != null) item { Hint(connectionMessage!!) }
                         if (networks.isEmpty()) {
                             item {
                                 FeatureCard("⌁", if (ru) "Пока нет результатов" else "No results yet",
@@ -219,7 +280,11 @@ private fun WifiFinderApp() {
                             }
                         } else {
                             items(networks, key = { it.bssid.ifBlank { it.ssid } }) { network ->
-                                WifiNetworkCard(network, ru)
+                                WifiNetworkCard(network, ru) {
+                                    selectedNetwork = network
+                                    passwordInput = ""
+                                    showConnectDialog = true
+                                }
                             }
                         }
                         item { Hint(if (ru) "Android ограничивает частоту сканирования. Поэтому иногда система возвращает кэшированные результаты — это нормально." else "Android rate-limits Wi-Fi scans, so cached results may sometimes be returned.") }
@@ -231,7 +296,45 @@ private fun WifiFinderApp() {
                     2 -> item { FeatureCard("⌖", if (ru) "Открытые точки доступа" else "Community hotspots", if (ru) "Каталог мест, где владельцы добровольно поделились данными о Wi-Fi." else "A directory of places where owners voluntarily shared Wi-Fi details.", if (ru) "Каталог подключим после подготовки источника данных" else "Directory data source comes later") }
                     else -> item { FeatureCard("↗", if (ru) "Проверка соединения" else "Connection check", if (ru) "Проверка доступности интернета, DNS и задержки без отправки личных данных." else "Check internet reachability, DNS and latency without sending personal data.", if (ru) "Диагностика — следующий этап" else "Diagnostics are next") }
                 }
-                item { Text("v0.2.0 • " + if (ru) "Ранняя сборка" else "Early build", color = Muted, fontSize = 11.sp, modifier = Modifier.fillMaxWidth()) }
+                item { Text("v0.3.0 • " + if (ru) "Ранняя сборка" else "Early build", color = Muted, fontSize = 11.sp, modifier = Modifier.fillMaxWidth()) }
+                item {
+                    if (showConnectDialog && selectedNetwork != null) {
+                        val network = selectedNetwork!!
+                        AlertDialog(
+                            onDismissRequest = { showConnectDialog = false },
+                            title = { Text((if (ru) "Подключить к " else "Connect to ") + network.ssid + "?") },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Text((if (ru) "Защита: " else "Security: ") + network.security + (if (ru) ". Android покажет системное подтверждение." else ". Android will show its system confirmation."))
+                                    if (network.security != "Open") {
+                                        OutlinedTextField(
+                                            value = passwordInput,
+                                            onValueChange = { passwordInput = it },
+                                            label = { Text(if (ru) "Пароль Wi-Fi" else "Wi-Fi password") },
+                                            singleLine = true,
+                                            visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation()
+                                        )
+                                    } else {
+                                        Text(if (ru) "Сеть открытая — пароль не требуется." else "This is an open network — no password is required.")
+                                    }
+                                }
+                            },
+                            confirmButton = {
+                                TextButton(onClick = { submitConnection(network, passwordInput) }) {
+                                    Text(if (ru) "Продолжить" else "Continue", color = Mint)
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { showConnectDialog = false }) {
+                                    Text(if (ru) "Отмена" else "Cancel", color = Muted)
+                                }
+                            },
+                            containerColor = Surface,
+                            titleContentColor = White,
+                            textContentColor = Muted
+                        )
+                    }
+                }
             }
         }
     }
@@ -261,8 +364,8 @@ private fun StatusCard(ru: Boolean, networkCount: Int) {
 }
 
 @Composable
-private fun WifiNetworkCard(network: WifiNetwork, ru: Boolean) {
-    Surface(color = Surface, shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
+private fun WifiNetworkCard(network: WifiNetwork, ru: Boolean, onClick: () -> Unit) {
+    Surface(color = Surface, shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth().clickable(onClick = onClick)) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
@@ -278,6 +381,7 @@ private fun WifiNetworkCard(network: WifiNetwork, ru: Boolean) {
                 trackColor = Surface2
             )
             Text((if (ru) "BSSID: " else "BSSID: ") + network.bssid, color = Muted, fontSize = 10.sp)
+            Text(if (ru) "Нажми, чтобы подключиться" else "Tap to connect", color = Mint, fontSize = 11.sp)
         }
     }
 }
